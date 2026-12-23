@@ -1,9 +1,8 @@
-
 // ==UserScript==
 // @name         GeoFS TCAS System
 // @namespace    http://tampermonkey.net/
-// @version      2.6
-// @description  GeoFS TCAS simulator with audio, movable UI and diagnostics
+// @version      2.7
+// @description  GeoFS TCAS simulator with improved TA/RA logic, audio, movable UI and diagnostics
 // @author       NOT AMYY
 // @match        https://www.geo-fs.com/*
 // @match        https://geo-fs.com/*
@@ -13,7 +12,7 @@
 (function () {
     "use strict";
 
-    console.log("[TCAS] GeoFS TCAS System v2.6 starting...");
+    console.log("[TCAS] GeoFS TCAS System v2.7 starting...");
 
     // ==========================================
     // AUDIO SETTINGS
@@ -27,18 +26,13 @@
         clear: "clear-of-conflict.wav",
         descend: "descend-descend.wav",
         increaseDescend: "increase-descend.wav",
-
-        // BOTH MAINTAIN CALLOUTS
         crossingMaintain:
             "maintain-vertical-speed-crossing-maintain.wav",
-
         maintain:
             "maintain-vertical-speed-maintain.wav",
-
         monitor: "monitor-vertical-speed.wav",
         climbNow: "tcas-climb-now.wav",
         increaseClimb: "tcas-increase-climb-fixed.wav",
-
         testPass: "tcas-test-pass.wav",
         testFail: "tcas-test-fail.wav"
     };
@@ -56,17 +50,35 @@
     ];
 
     // ==========================================
-    // SETTINGS
+    // SETTINGS  (distances NM, altitudes feet)
     // ==========================================
 
     const SETTINGS = {
         enabled: true,
         testRunning: false,
-        alertDistance: 5,
-        criticalDistance: 2,
-        alertAltitude: 1200,
-        criticalAltitude: 600,
-        updateInterval: 1000
+
+        // Traffic Advisory (TA) volume
+        taDistanceNM: 6.0,
+        taAltitudeFt: 850,
+
+        // Resolution Advisory (RA) volume
+        raDistanceNM: 3.0,
+        raAltitudeFt: 600,
+
+        // Corrective / “increase” RA (closer)
+        hardRaDistanceNM: 1.5,
+        hardRaAltitudeFt: 350,
+
+        // Ignore traffic far above/below (no threat)
+        maxVerticalSepFt: 2500,
+
+        // Min ground speed (kt) / AGL (ft) before TCAS is active in air
+        minAglFt: 900,
+
+        // Don’t re-play the same callout more often than this (ms)
+        alertCooldownMs: 8000,
+
+        updateInterval: 800
     };
 
     let currentAudio = null;
@@ -74,6 +86,7 @@
     let testCancelled = false;
     let lastAlert = "";
     let lastAlertTime = 0;
+    let clearArmed = false; // only announce CLEAR after a real TA/RA
 
     // ==========================================
     // AUDIO FUNCTIONS
@@ -250,12 +263,13 @@
                 error
             );
 
+            const failedName = currentTestName;
             currentTestName = null;
             stopAudio();
 
             setStatus(
                 "FAILED: " +
-                (AUDIO[currentTestName] || "TEST AUDIO")
+                (AUDIO[failedName] || "TEST AUDIO")
             );
 
             play("testFail");
@@ -276,11 +290,13 @@
 
     function getOwnPosition() {
         const aircraft = getOwnAircraft();
-
         if (!aircraft) return null;
 
         if (typeof aircraft.getCoordinates === "function") {
-            return aircraft.getCoordinates();
+            try {
+                const c = aircraft.getCoordinates();
+                if (c && Number.isFinite(Number(c[0]))) return c;
+            } catch (_) {}
         }
 
         return aircraft.llaLocation ||
@@ -291,25 +307,98 @@
 
     function isOnGround() {
         const aircraft = getOwnAircraft();
+        if (!aircraft) return true;
 
-        if (!aircraft) return false;
+        if (aircraft.groundContact === true || aircraft.isOnGround === true) {
+            return true;
+        }
 
-        return aircraft.groundContact === true ||
-            aircraft.isOnGround === true;
+        // Fallback: very low AGL
+        const agl = getOwnAglFt();
+        return agl != null && agl < 20;
     }
 
-    function getTraffic() {
-        const multiplayer = window.multiplayer;
+    /** Own altitude above ground, feet (best effort). */
+    function getOwnAglFt() {
+        const aircraft = getOwnAircraft();
+        const anim = window.geofs?.animation?.values;
 
-        if (!multiplayer) return [];
+        if (anim && typeof anim.altitude === "number") {
+            // Often already feet AGL or MSL depending on build — prefer explicit AGL keys
+        }
+        if (anim && typeof anim.elevAboveGround === "number") {
+            return anim.elevAboveGround * (anim.elevAboveGround < 500 ? 3.28084 : 1);
+        }
+        if (anim && typeof anim.groundElevation === "number" && typeof anim.altitude === "number") {
+            // altitude often feet MSL, groundElevation meters or feet — heuristic
+            let elev = anim.groundElevation;
+            let alt = anim.altitude;
+            if (elev < 10000 && alt > elev * 2) {
+                // elev likely meters
+                elev *= 3.28084;
+            }
+            return alt - elev;
+        }
 
-        return multiplayer.visibleUsers ||
-            multiplayer.users ||
-            [];
+        const pos = getOwnPosition();
+        if (pos && Number.isFinite(Number(pos[2]))) {
+            // lla alt is meters MSL — without terrain, treat as crude AGL proxy only when low
+            return Number(pos[2]) * 3.28084;
+        }
+        return null;
+    }
+
+    /** Vertical speed feet/min if available. */
+    function getOwnVerticalSpeedFpm() {
+        const anim = window.geofs?.animation?.values;
+        if (!anim) return 0;
+
+        const candidates = [
+            anim.verticalSpeed,
+            anim.vSpeed,
+            anim.climbrate,
+            anim.climbRate
+        ];
+
+        for (const v of candidates) {
+            if (typeof v === "number" && Number.isFinite(v)) {
+                // GeoFS often uses m/s or ft/s — normalize roughly to fpm
+                const abs = Math.abs(v);
+                if (abs < 50) {
+                    // likely m/s
+                    return v * 196.85;
+                }
+                if (abs < 200) {
+                    // likely ft/s
+                    return v * 60;
+                }
+                return v; // already fpm-ish
+            }
+        }
+        return 0;
+    }
+
+    function getTrafficList() {
+        const mp = window.multiplayer;
+        if (!mp) return [];
+
+        // Prefer arrays GeoFS exposes for other players
+        if (Array.isArray(mp.visibleUsers)) return mp.visibleUsers;
+        if (Array.isArray(mp.users)) return mp.users;
+
+        // Sometimes users is a map/object keyed by id
+        if (mp.users && typeof mp.users === "object") {
+            return Object.values(mp.users);
+        }
+        if (mp.visibleUsers && typeof mp.visibleUsers === "object") {
+            return Object.values(mp.visibleUsers);
+        }
+
+        return [];
     }
 
     // ==========================================
-    // DISTANCE CALCULATIONS
+    // DISTANCE / ALTITUDE
     // ==========================================
 
     function toRadians(value) {
@@ -337,62 +426,149 @@
             Math.cos(toRadians(lat2)) *
             Math.sin(dLon / 2) ** 2;
 
-        const distance =
-            2 * 3440.065 *
-            Math.atan2(
-                Math.sqrt(value),
-                Math.sqrt(1 - value)
-            );
-
-        return distance;
+        return 2 * 3440.065 * Math.atan2(
+            Math.sqrt(value),
+            Math.sqrt(1 - value)
+        );
     }
 
-    function getAltitude(position) {
+    /** Convert position altitude (meters MSL from LLA) to feet. */
+    function altFtFromLla(position) {
         if (!position) return 0;
-        return Number(position[2]) || 0;
+        const m = Number(position[2]);
+        if (!Number.isFinite(m)) return 0;
+        return m * 3.28084;
     }
-
-    // ==========================================
-    // TRAFFIC DETECTION
-    // ==========================================
 
     function getTrafficPosition(user) {
-        return user?.lastUpdate?.co ||
-            user?.referencePoint?.lla ||
-            user?.llaLocation ||
-            user?.coordinates ||
+        if (!user) return null;
+
+        return user.lastUpdate?.co ||
+            user.referencePoint?.lla ||
+            user.llaLocation ||
+            user.lla ||
+            user.coordinates ||
+            user.aircraft?.llaLocation ||
             null;
     }
 
-    function getNearestTraffic() {
-        const ownPosition = getOwnPosition();
+    function getTrafficVerticalSpeedFpm(user) {
+        // Best-effort from multiplayer update packets if present
+        const u = user?.lastUpdate || user;
+        const candidates = [
+            u?.vs,
+            u?.verticalSpeed,
+            u?.vSpeed,
+            user?.verticalSpeed
+        ];
+        for (const v of candidates) {
+            if (typeof v === "number" && Number.isFinite(v)) {
+                const abs = Math.abs(v);
+                if (abs < 50) return v * 196.85;
+                if (abs < 200) return v * 60;
+                return v;
+            }
+        }
+        return 0;
+    }
 
+    /**
+     * Find the most threatening nearby aircraft (not simply nearest in NM).
+     * Score blends range and vertical separation.
+     */
+    function getThreatTraffic() {
+        const ownPosition = getOwnPosition();
         if (!ownPosition) return null;
 
-        let nearest = null;
+        const ownAlt = altFtFromLla(ownPosition);
+        let best = null;
+        let bestScore = Infinity;
 
-        for (const user of getTraffic()) {
+        for (const user of getTrafficList()) {
+            // Skip self if marked
+            if (user === getOwnAircraft()) continue;
+            if (user?.isCurrentUser || user?.current) continue;
+
             const trafficPosition = getTrafficPosition(user);
-
             if (!trafficPosition) continue;
 
-            const distance =
-                distanceNM(ownPosition, trafficPosition);
+            const distance = distanceNM(ownPosition, trafficPosition);
+            if (!Number.isFinite(distance) || distance > 40) continue;
 
-            const altitudeDifference = Math.abs(
-                getAltitude(ownPosition) -
-                getAltitude(trafficPosition)
-            );
+            const trafAlt = altFtFromLla(trafficPosition);
+            const dAlt = trafAlt - ownAlt; // + = traffic above us
+            const absDAlt = Math.abs(dAlt);
 
-            if (!nearest || distance < nearest.distance) {
-                nearest = {
+            if (absDAlt > SETTINGS.maxVerticalSepFt) continue;
+
+            // Simple threat score: horizontal NM + vertical/1000
+            const score = distance + absDAlt / 1000;
+
+            if (score < bestScore) {
+                bestScore = score;
+                best = {
                     distance,
-                    altitudeDifference
+                    dAltFt: dAlt,
+                    absDAltFt: absDAlt,
+                    ownAltFt: ownAlt,
+                    trafAltFt: trafAlt,
+                    trafVsFpm: getTrafficVerticalSpeedFpm(user),
+                    callsign: user.callsign || user.name || user.id || "?"
                 };
             }
         }
 
-        return nearest;
+        return best;
+    }
+
+    // ==========================================
+    // RA SENSE (climb vs descend)
+    // ==========================================
+
+    /**
+     * Choose climb or descend RA.
+     * Prefer moving away from traffic vertically; bias with own VS.
+     */
+    function chooseRaSense(threat) {
+        const ownVs = getOwnVerticalSpeedFpm();
+        const dAlt = threat.dAltFt; // traffic relative to us
+
+        // Traffic well above → descend; well below → climb
+        if (dAlt > 150) return "descend";
+        if (dAlt < -150) return "climb";
+
+        // Nearly co-altitude: use relative vertical rates
+        const closingVs = ownVs - threat.trafVsFpm;
+        // If we're already climbing through them, continue climb; else descend
+        if (Math.abs(ownVs) > 400) {
+            return ownVs > 0 ? "climb" : "descend";
+        }
+
+        // Default: slight preference based on residual dAlt
+        return dAlt >= 0 ? "descend" : "climb";
+    }
+
+    function announce(alertId, statusText, soundName) {
+        const now = Date.now();
+
+        if (
+            alertId === lastAlert &&
+            now - lastAlertTime < SETTINGS.alertCooldownMs
+        ) {
+            // Refresh status text only
+            setStatus(statusText);
+            return;
+        }
+
+        lastAlert = alertId;
+        lastAlertTime = now;
+        setStatus(statusText);
+
+        if (soundName) play(soundName);
+
+        if (alertId !== "clear" && alertId !== "standby" && alertId !== "ground") {
+            clearArmed = true;
+        }
     }
 
     // ==========================================
@@ -400,58 +576,135 @@
     // ==========================================
 
     function processTCAS() {
+        if (SETTINGS.testRunning) return;
+
         if (!SETTINGS.enabled) {
             setStatus("TCAS DISABLED");
             return;
         }
 
         if (isOnGround()) {
+            if (lastAlert !== "ground") {
+                lastAlert = "ground";
+                clearArmed = false;
+            }
             setStatus("TCAS GROUND INHIBIT");
-            lastAlert = "";
             return;
         }
 
-        const traffic = getNearestTraffic();
-
-        if (!traffic) {
-            setStatus("TCAS STANDBY");
+        const agl = getOwnAglFt();
+        if (agl != null && agl < SETTINGS.minAglFt) {
+            setStatus("TCAS INHIBIT (LOW ALT)");
             return;
         }
 
-        const {
-            distance,
-            altitudeDifference
-        } = traffic;
+        const threat = getThreatTraffic();
 
-        if (
-            distance > SETTINGS.alertDistance ||
-            altitudeDifference > SETTINGS.alertAltitude
-        ) {
-            if (lastAlert !== "clear") {
-                lastAlert = "clear";
-                setStatus("CLEAR OF CONFLICT");
-                play("clear");
+        if (!threat) {
+            if (clearArmed) {
+                announce("clear", "CLEAR OF CONFLICT", "clear");
+                clearArmed = false;
+            } else {
+                setStatus("TCAS STANDBY");
+                lastAlert = "standby";
             }
             return;
         }
 
+        const { distance, absDAltFt, dAltFt } = threat;
+        const rangeTxt =
+            distance.toFixed(1) + " NM · Δalt " +
+            Math.round(dAltFt) + " ft";
+
+        // Outside TA volume
         if (
-            distance <= SETTINGS.criticalDistance &&
-            altitudeDifference <= SETTINGS.criticalAltitude
+            distance > SETTINGS.taDistanceNM ||
+            absDAltFt > SETTINGS.taAltitudeFt
         ) {
-            if (lastAlert !== "descend") {
-                lastAlert = "descend";
-                setStatus("TRAFFIC ALERT: DESCEND");
-                play("descend");
+            if (clearArmed) {
+                announce(
+                    "clear",
+                    "CLEAR OF CONFLICT · " + rangeTxt,
+                    "clear"
+                );
+                clearArmed = false;
+            } else {
+                setStatus("TCAS STANDBY · " + rangeTxt);
+                lastAlert = "standby";
             }
             return;
         }
 
-        if (lastAlert !== "traffic") {
-            lastAlert = "traffic";
-            setStatus("TRAFFIC DETECTED");
-            play("traffic");
+        // Hard RA
+        if (
+            distance <= SETTINGS.hardRaDistanceNM &&
+            absDAltFt <= SETTINGS.hardRaAltitudeFt
+        ) {
+            const sense = chooseRaSense(threat);
+            if (sense === "climb") {
+                announce(
+                    "increaseClimb",
+                    "RA: INCREASE CLIMB · " + rangeTxt,
+                    "increaseClimb"
+                );
+            } else {
+                announce(
+                    "increaseDescend",
+                    "RA: INCREASE DESCENT · " + rangeTxt,
+                    "increaseDescend"
+                );
+            }
+            return;
         }
+
+        // Standard RA
+        if (
+            distance <= SETTINGS.raDistanceNM &&
+            absDAltFt <= SETTINGS.raAltitudeFt
+        ) {
+            const sense = chooseRaSense(threat);
+            const ownVs = getOwnVerticalSpeedFpm();
+
+            // If already moving correctly with good rate → maintain / monitor
+            if (sense === "climb" && ownVs > 1200) {
+                announce(
+                    "maintain",
+                    "RA: MAINTAIN VS · " + rangeTxt,
+                    "maintain"
+                );
+                return;
+            }
+            if (sense === "descend" && ownVs < -1200) {
+                announce(
+                    "maintain",
+                    "RA: MAINTAIN VS · " + rangeTxt,
+                    "maintain"
+                );
+                return;
+            }
+
+            if (sense === "climb") {
+                announce(
+                    "climb",
+                    "RA: CLIMB · " + rangeTxt,
+                    "climbNow"
+                );
+            } else {
+                announce(
+                    "descend",
+                    "RA: DESCEND · " + rangeTxt,
+                    "descend"
+                );
+            }
+            return;
+        }
+
+        // TA only
+        announce(
+            "traffic",
+            "TA: TRAFFIC · " + rangeTxt,
+            "traffic"
+        );
     }
 
     // ==========================================
@@ -466,7 +719,7 @@
         position: fixed;
         top: 120px;
         right: 30px;
-        width: 270px;
+        width: 280px;
         background: #101820;
         color: white;
         border: 2px solid #00aaff;
@@ -522,7 +775,8 @@
             color:#aaa;
             margin-top:10px;
         ">
-            SIMULATION ONLY · PRESS T TO TOGGLE
+            SIMULATION ONLY · PRESS T TO TOGGLE<br>
+            v2.7 · TA/RA by range + Δalt (ft)
         </div>
     `;
 
@@ -555,6 +809,7 @@
         );
 
         lastAlert = "";
+        clearArmed = false;
     });
 
     testButton.addEventListener("click", runTest);
@@ -636,6 +891,6 @@
         SETTINGS.updateInterval
     );
 
-    console.log("[TCAS] GeoFS TCAS System v2.6 loaded.");
+    console.log("[TCAS] GeoFS TCAS System v2.7 loaded.");
 
 })();
